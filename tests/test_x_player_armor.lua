@@ -6702,6 +6702,213 @@ test("Cloudcraft & armor_monoid Compatibility (Issue #4)", function()
 	x_player_armor.override.captured_legacy_armor = saved_captured_legacy
 end)
 
+test("i3 Inventory Tab Hook: 3D Armor Preview, Upvalue set_fs, Legacy Geometry, Equip & Death Sync", function()
+	local saved_i3 = rawget(_G, "i3")
+	local orig_hook_enabled = x_player_armor.ui.hook_i3_inventory_tab
+
+	-- Build realistic mock i3 matching i3/src/api.lua and i3/src/gui.lua
+	local mock_i3
+	local function build_mock_fs(player, data)
+		local fs = setmetatable({}, {
+			__call = function(t, s)
+				table.insert(t, s)
+			end,
+		})
+		local tab = mock_i3.tabs[data.tab or 1]
+		if tab and tab.formspec then
+			tab.formspec(player, data, fs)
+		end
+		return table.concat(fs)
+	end
+
+	mock_i3 = {
+		modules = {armor = true},
+		data = {},
+		tabs = {
+			{
+				name = "inventory",
+				description = "Inventory",
+				slots = true,
+				formspec = function(player, data, fs)
+					local props = player:get_properties()
+					local ctn_hgt = data.legacy_inventory and 6.1 or 6.3
+					if props.mesh ~= "" then
+						fs(string.format(
+							"model[0.200000,0.200000;4.000000,%f;player_model;%s;%s;0,-150;false;false;0,79;30]",
+							ctn_hgt,
+							props.mesh,
+							table.concat(props.textures or {"character.png"}, ",")
+						))
+					else
+						fs(string.format("image[0.7,0.2;2.5,%f;%s]", 2.5 * (props.visual_size and props.visual_size.y or 1), props.textures[1]))
+					end
+					fs("label[4.5,0.5;Inventory Content]")
+				end,
+			},
+		},
+	}
+	function mock_i3.set_fs(player)
+		local pname = player:get_player_name()
+		local pdata = mock_i3.data[pname]
+		if not pdata then return end
+		player:set_inventory_formspec(build_mock_fs(player, pdata))
+	end
+
+	-- Simulate i3's internal modules capturing `local set_fs = i3.set_fs` before hook runs
+	local captured_set_fs = mock_i3.set_fs
+
+	rawset(_G, "i3", mock_i3)
+	orig_hook_enabled()
+
+	-- Verify idempotency: calling hook again must not double-wrap
+	local wrapped_fn = mock_i3.tabs[1].formspec
+	orig_hook_enabled()
+	assert(mock_i3.tabs[1].formspec == wrapped_fn, "Calling hook_i3_inventory_tab twice must not double-wrap tab.formspec")
+
+	local player = create_mock_player("i3_hero")
+	x_player_armor.inventory.init_player_inventory(player)
+	mock_i3.data["i3_hero"] = {tab = 1, legacy_inventory = false}
+
+	-- 1. Invoking via captured local set_fs upvalue must replace player_model with x_player_armor preview
+	captured_set_fs(player)
+	local base_fs = player:get_inventory_formspec()
+	assert(base_fs:find("model%[0%.200000,0%.200000;4%.000000,6%.300000;player_model;"),
+		"i3 player_model must preserve exact i3 geometry")
+	assert(base_fs:find("x_player_armor_preview%.glb"),
+		"Unarmored i3 player_model must use x_player_armor_preview.glb")
+	assert(base_fs:find(";0,%-150;false;true;0,0;0%]"),
+		"i3 player_model must enable mouse_control=true and use static 0,0;0 frames")
+	assert(base_fs:find("label%[4%.5,0%.5;Inventory Content%]"),
+		"Other elements in i3 inventory tab must be preserved")
+
+	-- 2. Legacy inventory height geometry (6.1) must be preserved
+	mock_i3.data["i3_hero"].legacy_inventory = true
+	captured_set_fs(player)
+	assert(player:get_inventory_formspec():find("model%[0%.200000,0%.200000;4%.000000,6%.100000;player_model;"),
+		"i3 legacy_inventory height (6.1) must be preserved")
+	mock_i3.data["i3_hero"].legacy_inventory = false
+
+	-- 3. Equipping armor + shield updates i3 player_model to assembled .glb + textures
+	local _, inv = x_player_armor.get_valid_player(player)
+	inv:set_stack("armor", 1, ItemStack("x_player_armor:helmet_diamond"))
+	inv:set_stack("armor", 5, ItemStack("x_player_armor:shield_steel"))
+	x_player_armor.set_player_armor(player)
+	x_player_armor.ui.refresh_player_formspec(player)
+
+	local equipped_fs = player:get_inventory_formspec()
+	assert(equipped_fs:find("x_pa_v24_[%x]+%.glb") or equipped_fs:find("x_player_armor_preview%.glb"),
+		"Equipped i3 player_model must render assembled/preview armor mesh")
+	assert(equipped_fs:find("x_player_armor_diamond%.png"),
+		"Equipped i3 player_model must include diamond helmet texture")
+	assert(equipped_fs:find("x_player_armor_steel%.png"),
+		"Equipped i3 player_model must include steel shield texture")
+
+	-- 4. Death drop/destroy clears i3 player_model via refresh_player_formspec
+	x_player_armor.inventory.handle_player_death(player)
+	local post_death_fs = player:get_inventory_formspec()
+	assert(not post_death_fs:find("x_player_armor_diamond%.png"),
+		"Death handler must clear dropped armor from i3 player_model preview")
+	assert(not post_death_fs:find("x_player_armor_steel%.png"),
+		"Death handler must clear dropped shield from i3 player_model preview")
+
+	-- 5. Non-mesh player (props.mesh == "") must remain untouched as 2D image
+	local sprite_player = create_mock_player("i3_sprite")
+	sprite_player:set_properties({mesh = "", textures = {"sprite_hero.png"}, visual_size = {x = 1, y = 1}})
+	x_player_armor.inventory.init_player_inventory(sprite_player)
+	mock_i3.data["i3_sprite"] = {tab = 1, legacy_inventory = false}
+	captured_set_fs(sprite_player)
+	local sprite_fs = sprite_player:get_inventory_formspec()
+	assert(sprite_fs:find("image%[0%.7,0%.2;2%.5,"), "Non-mesh player must keep i3 2D image element")
+	assert(not sprite_fs:find("model%["), "Non-mesh player must not have a model[] element injected")
+
+	-- Cleanup
+	rawset(_G, "i3", saved_i3)
+end)
+
+test("Preview Texture Escaping & Per-Player Non-Reentrant Media Readiness", function()
+	local saved_i3 = rawget(_G, "i3")
+	local orig_escape = core.formspec_escape
+	local orig_after = core.after
+	local orig_dyn_media = core.dynamic_add_media
+
+	-- Simulate real Luanti formspec_escape (escapes \, [, ], ;, ,)
+	core.formspec_escape = function(str)
+		return (str:gsub("([\\%[%];,])", "\\%1"))
+	end
+
+	-- 1. Texture modifiers with [ ] ; , inside a single skin slot must escape without breaking material commas
+	local p_esc = create_mock_player("esc_tester")
+	p_esc:set_properties({
+		mesh = "character.b3d",
+		textures = {"[combine:64x32:0,0=character.png"},
+	})
+	x_player_armor.inventory.init_player_inventory(p_esc)
+	local escaped_tex = x_player_armor.ui.get_escaped_preview_texture(p_esc, x_player_armor.constants.MODELS.preview)
+	assert(escaped_tex:find("^\\%[combine:64x32:0\\,0=character%.png,blank%.png,"),
+		"Escaped preview texture must escape brackets/commas inside slot while preserving material separator commas, got: " .. tostring(escaped_tex))
+
+	-- 2. Reconnect / multi-player readiness: global client_ready_media == true while player_ready_media == nil
+	-- must NOT synchronously recurse when ui.get_preview_model(player) is called
+	local scheduled_after = {}
+	core.after = function(delay, fn, ...)
+		local unpack_fn = unpack or table.unpack
+		local args = {...}
+		table.insert(scheduled_after, function() fn(unpack_fn(args)) end)
+	end
+	core.dynamic_add_media = function(opts, _cb)
+		table.insert(core.mock_dynamic_media, opts)
+		return true
+	end
+
+	local p1 = create_mock_player("ready_p1")
+	local p2 = create_mock_player("ready_p2")
+	x_player_armor.inventory.init_player_inventory(p1)
+	x_player_armor.inventory.init_player_inventory(p2)
+	local _, inv1 = x_player_armor.get_valid_player(p1)
+	local _, inv2 = x_player_armor.get_valid_player(p2)
+	inv1:set_stack("armor", 1, ItemStack("x_player_armor:helmet_diamond"))
+	inv2:set_stack("armor", 1, ItemStack("x_player_armor:helmet_diamond"))
+
+	local dyn_model = x_player_armor.gltf_assembler.resolve_player_preview(p1)
+	assert(dyn_model ~= nil, "Dynamic preview model must resolve for equipped helmet")
+	x_player_armor.gltf_assembler.media.mark_media_ready(dyn_model, "ready_p1")
+	assert(x_player_armor.gltf_assembler.is_media_ready(dyn_model, "ready_p1") == true,
+		"ready_p1 must be marked ready")
+	assert(x_player_armor.gltf_assembler.is_media_ready(dyn_model, "ready_p2") == false,
+		"ready_p2 must NOT be marked ready yet")
+
+	-- Simulate i3 refresh triggered when media arrives for ready_p2
+	local refresh_calls = 0
+	rawset(_G, "i3", {
+		set_fs = function(target_player)
+			refresh_calls = refresh_calls + 1
+			-- Re-query preview model inside set_fs just like the wrapped i3 inventory tab does
+			x_player_armor.ui.get_preview_model(target_player)
+		end,
+	})
+
+	-- This previously caused infinite recursion when client_ready_media[dyn_model] was true
+	local fallback_model = x_player_armor.ui.get_preview_model(p2)
+	assert(fallback_model == x_player_armor.constants.MODELS.preview,
+		"Pending player must fall back to static preview model without synchronous recursion")
+	assert(refresh_calls == 0,
+		"Pending readiness callback must not fire synchronously while media is unacknowledged for ready_p2")
+
+	-- Acknowledge media delivery for ready_p2 -> callback refreshes i3 once without recursion
+	x_player_armor.gltf_assembler.media.mark_media_ready(dyn_model, "ready_p2")
+	assert(refresh_calls == 1,
+		"mark_media_ready for ready_p2 must fire queued refresh callback exactly once, got: " .. tostring(refresh_calls))
+	assert(x_player_armor.ui.get_preview_model(p2) == dyn_model,
+		"ready_p2 must now resolve directly to dynamic preview model")
+
+	-- Restore mocks
+	core.formspec_escape = orig_escape
+	core.after = orig_after
+	core.dynamic_add_media = orig_dyn_media
+	rawset(_G, "i3", saved_i3)
+	x_player_armor.ui.pending_media_refreshes["ready_p2"] = nil
+end)
+
 print(string.format("\n=========================================="))
 print(string.format("  ALL %d UNIT TESTS PASSED SUCCESSFULLY!  ", passed))
 print(string.format("=========================================="))

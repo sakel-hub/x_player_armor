@@ -13,6 +13,7 @@
 ---@field client_ready_media table<string, boolean> Map of media filenames acknowledged as ready on client
 ---@field player_ready_media table<string, table<string, boolean>> Map of media filenames to tables of players acknowledging readiness
 ---@field ready_callbacks table<string, fun()[]> Map of media filenames to pending readiness callbacks
+---@field player_ready_callbacks table<string, table<string, fun()[]>> Map of media filenames to per-player pending readiness callbacks
 ---@field cache_index table<string, number> LRU access timestamps for disk cache management
 ---@field MAX_CACHE_FILES number Maximum number of cached models retained on disk
 local media = {
@@ -21,6 +22,7 @@ local media = {
 	client_ready_media = {},
 	player_ready_media = {},
 	ready_callbacks = {},
+	player_ready_callbacks = {},
 	cache_index = {},
 	MAX_CACHE_FILES = 200,
 }
@@ -100,6 +102,7 @@ function media.prune_cache()
 		media.delivered_players[fname] = nil
 		media.player_ready_media[fname] = nil
 		media.ready_callbacks[fname] = nil
+		media.player_ready_callbacks[fname] = nil
 		local hash = fname:match("^(.-)%.glb$")
 		if hash then
 			x_player_armor.gltf_assembler.cache[hash] = nil
@@ -147,10 +150,21 @@ end
 ---Queues or executes a callback once the specified dynamic media is acknowledged as ready on the client.
 ---@param filename string Model filename
 ---@param callback fun() Callback function executed when media is ready
-function media.when_media_ready(filename, callback)
+---@param player_name string? Optional target player name for per-player readiness gating
+function media.when_media_ready(filename, callback, player_name)
 	if not callback then return end
+	if player_name then
+		if media.is_media_ready(filename, player_name) then
+			core.after(0, callback)
+			return
+		end
+		media.player_ready_callbacks[filename] = media.player_ready_callbacks[filename] or {}
+		media.player_ready_callbacks[filename][player_name] = media.player_ready_callbacks[filename][player_name] or {}
+		table.insert(media.player_ready_callbacks[filename][player_name], callback)
+		return
+	end
 	if media.client_ready_media[filename] then
-		callback()
+		core.after(0, callback)
 		return
 	end
 	media.ready_callbacks[filename] = media.ready_callbacks[filename] or {}
@@ -164,6 +178,18 @@ function media.mark_media_ready(filename, player_name)
 	if player_name then
 		media.player_ready_media[filename] = media.player_ready_media[filename] or {}
 		media.player_ready_media[filename][player_name] = true
+
+		local per_file_cbs = media.player_ready_callbacks[filename]
+		local player_cbs = per_file_cbs and per_file_cbs[player_name]
+		if player_cbs then
+			per_file_cbs[player_name] = nil
+			if next(per_file_cbs) == nil then
+				media.player_ready_callbacks[filename] = nil
+			end
+			for i = 1, #player_cbs do
+				player_cbs[i]()
+			end
+		end
 	end
 	if media.client_ready_media[filename] then return end
 	media.client_ready_media[filename] = true
@@ -173,6 +199,18 @@ function media.mark_media_ready(filename, player_name)
 		media.ready_callbacks[filename] = nil
 		for i = 1, #cbs do
 			cbs[i]()
+		end
+	end
+
+	if not player_name then
+		local per_file_cbs = media.player_ready_callbacks[filename]
+		if per_file_cbs then
+			media.player_ready_callbacks[filename] = nil
+			for _, player_cbs in pairs(per_file_cbs) do
+				for i = 1, #player_cbs do
+					player_cbs[i]()
+				end
+			end
 		end
 	end
 end
@@ -269,6 +307,9 @@ function media.cleanup_player(player_name)
 	for _, players in pairs(media.player_ready_media) do
 		players[player_name] = nil
 	end
+	for _, players in pairs(media.player_ready_callbacks) do
+		players[player_name] = nil
+	end
 end
 
 ---Clears media delivery registries and purges disk cache files.
@@ -278,6 +319,7 @@ function media.clear_cache()
 	media.client_ready_media = {}
 	media.player_ready_media = {}
 	media.ready_callbacks = {}
+	media.player_ready_callbacks = {}
 	media.cache_index = {}
 	media.purge_legacy_storage()
 	local dir = media.get_cache_dir()

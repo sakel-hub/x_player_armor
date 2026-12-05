@@ -420,6 +420,7 @@ function inventory.handle_player_death(player)
 		save_inventory(player, inv)
 		x_player_armor.visuals.last_death_armor[name] = snapshot
 		x_player_armor.set_player_armor(player)
+		x_player_armor.ui.refresh_player_formspec(player)
 	end
 end
 
@@ -436,6 +437,7 @@ core.register_on_joinplayer(function(player)
 			end
 			x_player_armor.visuals.cleanup_orphaned_visuals()
 			x_player_armor.set_player_armor(player)
+			x_player_armor.ui.refresh_player_formspec(player)
 		end
 	end)
 	core.after(0.5, function()

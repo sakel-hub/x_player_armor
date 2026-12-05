@@ -238,7 +238,7 @@ end
 
 ---Resolves the dynamic preview model and composite textures for a player.
 ---@param player ObjectRef Player object reference
----@return string? model_name, string? textures_str Comma-separated textures string
+---@return string? model_name, string? textures_str, string[]? textures_array Comma-separated textures string and raw textures array
 function assembler.resolve_player_preview(player)
 	local name, inv = x_player_armor.get_valid_player(player)
 	if not name or not inv then return nil, nil end
@@ -273,7 +273,7 @@ function assembler.resolve_player_preview(player)
 		table.insert(textures_array, ctex)
 	end
 
-	return model_filename, table.concat(textures_array, ",")
+	return model_filename, table.concat(textures_array, ","), textures_array
 end
 
 ---Resolves the preview model and composite textures array for an armor stand.

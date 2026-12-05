@@ -4,6 +4,7 @@ local ui = {
 	sfinv_open_players = {},
 	unified_inv_open_players = {},
 	player_wield = {},
+	pending_media_refreshes = {},
 }
 
 local S = core.get_translator("x_player_armor")
@@ -120,6 +121,22 @@ function ui.get_wield_texture(player)
 	return ui.get_item_wield_texture(player:get_wielded_item())
 end
 
+---Escapes formspec-special characters inside each material texture slot while preserving comma separators.
+---@param textures string[]|string? Texture array or comma-separated texture string
+---@return string escaped_textures
+local function escape_model_textures(textures)
+	if type(textures) == "table" then
+		local escaped = {}
+		for i = 1, #textures do
+			escaped[i] = core.formspec_escape(tostring(textures[i] or "blank.png"))
+		end
+		return table.concat(escaped, ",")
+	elseif type(textures) == "string" and textures ~= "" then
+		return (textures:gsub("([\\%[%];])", "\\%1"))
+	end
+	return "blank.png"
+end
+
 ---Builds the composite preview texture for the 3D formspec model.
 ---For 6-material meshes (e.g. x_player_armor_preview.glb): returns "body10,body18,head,torso,legs,feet"
 ---@param player ObjectRef
@@ -143,6 +160,28 @@ function ui.get_preview_texture(player, preview_model)
 	return table.concat(base_texs, ",")
 end
 
+---Builds a formspec-escaped composite preview texture string for model[...] elements.
+---@param player ObjectRef
+---@param preview_model? string Optional preview model override
+---@return string escaped_composite_texture
+function ui.get_escaped_preview_texture(player, preview_model)
+	if player then
+		local name = player:get_player_name()
+		if not preview_model or preview_model ~= x_player_armor.constants.MODELS.preview then
+			local dyn_model, dyn_textures, dyn_tex_array = x_player_armor.gltf_assembler.resolve_player_preview(player)
+			if dyn_model and (dyn_tex_array or dyn_textures) and x_player_armor.gltf_assembler.is_media_ready(dyn_model, name) then
+				return escape_model_textures(dyn_tex_array or dyn_textures)
+			end
+		end
+	end
+
+	local _, inv = x_player_armor.get_valid_player(player)
+	local armor_list = inv and inv:get_list("armor")
+	local skin_info = x_player_armor.skins.resolve_player_skin(player)
+	local base_texs = x_player_armor.gltf_assembler.resolve_base_preview_textures(armor_list, skin_info)
+	return escape_model_textures(base_texs)
+end
+
 ui.registered_preview_models = {
 	["character.glb"] = "x_player_armor_preview.glb",
 	["character.b3d"] = "x_player_armor_preview.glb",
@@ -161,14 +200,23 @@ function ui.get_preview_model(player)
 		local dyn_model = x_player_armor.gltf_assembler.resolve_player_preview(player)
 		if dyn_model then
 			if x_player_armor.gltf_assembler.is_media_ready(dyn_model, name) then
+				if ui.pending_media_refreshes[name] == dyn_model then
+					ui.pending_media_refreshes[name] = nil
+				end
 				return dyn_model
 			end
 			-- Seamlessly upgrade to assembled model as soon as client receives the media
-			x_player_armor.gltf_assembler.when_media_ready(dyn_model, function()
-				if player:is_player() then
-					ui.refresh_player_formspec(player)
-				end
-			end)
+			if ui.pending_media_refreshes[name] ~= dyn_model then
+				ui.pending_media_refreshes[name] = dyn_model
+				x_player_armor.gltf_assembler.when_media_ready(dyn_model, function()
+					if ui.pending_media_refreshes[name] == dyn_model then
+						ui.pending_media_refreshes[name] = nil
+					end
+					if player:is_player() then
+						ui.refresh_player_formspec(player)
+					end
+				end, name)
+			end
 		end
 	end
 	return x_player_armor.constants.MODELS.preview
@@ -449,7 +497,7 @@ function ui.get_formspec(player)
 	local name = player:get_player_name()
 	local pdef = x_player_armor.get_player_def(player)
 	local preview_model = ui.get_preview_model(player)
-	local preview_texture = ui.get_preview_texture(player, preview_model)
+	local preview_texture = ui.get_escaped_preview_texture(player, preview_model)
 
 	local fs = {
 		"formspec_version[7]",
@@ -566,7 +614,7 @@ function ui.refresh_player_formspec(player)
 
 	-- i3 inventory refresh
 	local i3_api = x_player_armor.get_mod_api("i3")
-	if i3_api then
+	if i3_api and type(i3_api.set_fs) == "function" then
 		i3_api.set_fs(player)
 	end
 
@@ -701,6 +749,7 @@ core.register_on_leaveplayer(function(player)
 	ui.open_players[name] = nil
 	ui.sfinv_open_players[name] = nil
 	ui.unified_inv_open_players[name] = nil
+	ui.pending_media_refreshes[name] = nil
 end)
 
 core.register_on_mods_loaded(function()
@@ -762,7 +811,7 @@ if sfinv_api then
 			local name = player:get_player_name()
 			ui.check_wield_change(player, true)
 			local preview_model = ui.get_preview_model(player)
-			local preview_texture = ui.get_preview_texture(player, preview_model)
+			local preview_texture = ui.get_escaped_preview_texture(player, preview_model)
 			local pdef = x_player_armor.get_player_def(player)
 
 			local fs = {
@@ -843,7 +892,7 @@ function ui.get_unified_inventory_formspec(player, perplayer_formspec)
 
 	local is_lite = style.is_lite_mode == true
 	local preview_model = ui.get_preview_model(player)
-	local preview_texture = ui.get_preview_texture(player, preview_model)
+	local preview_texture = ui.get_escaped_preview_texture(player, preview_model)
 	local pdef = x_player_armor.get_player_def(player)
 	local stats_text = ui.build_stats_hypertext(pdef, player)
 
@@ -1021,6 +1070,53 @@ function ui.get_legacy_formspec(player, _page)
 	end
 	return ""
 end
+
+---Hooks i3's inventory tab formspec builder so its player_model displays equipped 3D armor.
+function ui.hook_i3_inventory_tab()
+	local i3_api = x_player_armor.get_mod_api("i3")
+	if not i3_api or type(i3_api.tabs) ~= "table" then
+		return
+	end
+
+	for i = 1, #i3_api.tabs do
+		local tab = i3_api.tabs[i]
+		if type(tab) == "table" and tab.name == "inventory" and type(tab.formspec) == "function" then
+			if tab._x_player_armor_wrapped then
+				return
+			end
+			tab._x_player_armor_wrapped = true
+			local orig_formspec = tab.formspec
+			tab.formspec = function(player, data, fs)
+				local start_idx = #fs + 1
+				orig_formspec(player, data, fs)
+				if not player or not player:is_player() then
+					return
+				end
+				for idx = start_idx, #fs do
+					local entry = fs[idx]
+					if type(entry) == "string" then
+						local geom = entry:match("^model%[([^;]+;[^;]+);player_model;")
+						if geom then
+							local preview_model = ui.get_preview_model(player)
+							local preview_texture = ui.get_escaped_preview_texture(player, preview_model)
+							fs[idx] = string.format(
+								"model[%s;player_model;%s;%s;0,-150;false;true;0,0;0]",
+								geom,
+								core.formspec_escape(preview_model),
+								preview_texture
+							)
+							break
+						end
+					end
+				end
+			end
+			return
+		end
+	end
+end
+
+ui.hook_i3_inventory_tab()
+core.register_on_mods_loaded(ui.hook_i3_inventory_tab)
 
 x_player_armor.ui = ui
 return ui
